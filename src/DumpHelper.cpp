@@ -1,4 +1,4 @@
-// Version 16: one-shot dump writer AND persistent independent watchdog.
+// Version 17: one-shot dump writer AND persistent independent watchdog.
 // --watch <pid> <mapping> <directory>; --capture <pid> <folder> <level> <mapping>
 // --waitchains <pid> <folder> <mapping>: isolated, non-suspending WCT child.
 // Legacy syntax remains: <pid> <output.dmp> <level 1-3>.
@@ -9,6 +9,8 @@
 #include "ExternalWaitChains.h"
 #include "HookTrace.h"
 #include "CallStacks.h"
+#include "Verdict.h"
+#include "SessionEnd.h"
 #include <DbgHelp.h>
 #include <TlHelp32.h>
 #include <algorithm>
@@ -25,15 +27,19 @@ namespace fs = std::filesystem;
 // Never terminate a worker while Skyrim is alive: it may briefly own a suspended thread.
 class TargetLifetime {
     HANDLE process_ = nullptr, stop_ = nullptr, thread_ = nullptr;
+    DWORD graceMs_ = 0;
     static DWORD WINAPI WaitForTarget(void* self) {
         auto& target = *static_cast<TargetLifetime*>(self);
         HANDLE handles[] = {target.stop_, target.process_};
-        if (WaitForMultipleObjects(2, handles, FALSE, INFINITE) == WAIT_OBJECT_0 + 1)
+        if (WaitForMultipleObjects(2, handles, FALSE, INFINITE) == WAIT_OBJECT_0 + 1) {
+            // (17) the monitor gets a moment to write LastSession.txt before this safety net ends it
+            if (target.graceMs_ && WaitForSingleObject(target.stop_, target.graceMs_) == WAIT_OBJECT_0) return 0;
             TerminateProcess(GetCurrentProcess(), 11); // only this helper, and only AFTER Skyrim has exited
+        }
         return 0;
     }
 public:
-    explicit TargetLifetime(DWORD pid, ULONGLONG expectedCreation = 0) {
+    explicit TargetLifetime(DWORD pid, ULONGLONG expectedCreation = 0, DWORD graceMs = 0) : graceMs_(graceMs) {
         process_ = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
         if (!process_ || WaitForSingleObject(process_, 0) != WAIT_TIMEOUT) return;
         FILETIME created{}, exited{}, kernel{}, user{};
@@ -190,8 +196,20 @@ static void Prune(const fs::path& root, const std::wstring& prefix, DWORD keep) 
         if (it->is_directory(ec) && it->path().filename().wstring().rfind(prefix, 0) == 0) paths.push_back(it->path());
     std::sort(paths.begin(), paths.end());
     // Folder names begin with a fixed-width wall-clock timestamp.
-    while (paths.size() >= std::max<DWORD>(keep, 1)) {
-        fs::remove_all(paths.front(), ec); paths.erase(paths.begin());
+    // (17) The newest report of each kind of freeze (its signature) is kept; older ones go first.
+    std::map<std::string, std::size_t> newest;
+    for (std::size_t i = 0; i < paths.size(); ++i) {
+        const auto sig = Verdict::SignatureOf(paths[i]);
+        if (!sig.empty()) newest[sig] = i;
+    }
+    std::vector<bool> keepIt(paths.size(), false);
+    for (const auto& [sig, i] : newest) keepIt[i] = true;
+    std::size_t count = paths.size();
+    const std::size_t limit = std::max<DWORD>(keep, 1);
+    for (std::size_t i = 0; i < paths.size() && count >= limit; ++i) {
+        if (keepIt[i] && count < limit + 30) continue;  // protected, unless there are far too many kinds
+        fs::remove_all(paths[i], ec);
+        --count;
     }
 }
 static void PruneMonitorLogs(const fs::path& root) {
@@ -220,13 +238,25 @@ static int Watch(DWORD pid, const wchar_t* mappingName, const fs::path& root) {
     if (!p || p->version != kIndependentProtocol || p->pid != pid) {
         if (p) UnmapViewOfFile(p); CloseHandle(mapping); CloseHandle(process); return 7;
     }
-    TargetLifetime lifetime(pid, p->targetCreationTime);
+    TargetLifetime lifetime(pid, p->targetCreationTime, 20000);
     if (!lifetime) { UnmapViewOfFile(p); CloseHandle(mapping); CloseHandle(process); return 11; }
     std::error_code ec;
     fs::create_directories(root, ec);
     PruneMonitorLogs(root);
     const auto log = root / (L"independent_" + Stamp() + L".log");
-    Log(log, "version 16 independent watchdog ready (protocol 13); manual capture available during startup; focus never suppresses capture; target pid " + std::to_string(pid));
+    Log(log, "version 17 independent watchdog ready (protocol 14); manual capture available during startup; focus never suppresses capture; target pid " + std::to_string(pid));
+    // (17) session watch: RAM paging, modules (for naming survived errors, Open Papyrus), Open Papyrus early catch
+    SessionEnd::Paging paging;
+    SessionEnd::Facts facts;
+    facts.started = SessionEnd::Stamp();
+    const auto sessionStart = fs::file_time_type::clock::now();
+    std::vector<SessionEnd::ModuleRange> mods = SessionEnd::Modules(pid);
+    bool openPapyrus = SessionEnd::HasOpenPapyrus(mods);
+    if (openPapyrus) Log(log, "Open Papyrus detected (OpenPapyrus.dll): treated as the script engine; its 5-second worker stop is caught at about 2.5 seconds");
+    if (!paging.Available()) Log(log, "RAM paging check unavailable (performance counter \\Memory\\Pages Input/sec could not be opened)");
+    ULONGLONG lastSample = 0, lastModules = GetTickCount64(), loadBegan = 0, loadPagingMs = 0;
+    bool pagingWas = false, wasLoading = false, opChecked = false, opTrigger = false, workerOp = false;
+    fs::path currentFolder;
     wchar_t exe[32768]{}; GetModuleFileNameW(nullptr, exe, 32768);
     HANDLE worker = nullptr;
     bool workerManual = false;
@@ -244,6 +274,15 @@ static int Watch(DWORD pid, const wchar_t* mappingName, const fs::path& root) {
             DWORD code = 0; GetExitCodeProcess(worker, &code);
             Log(log, "capture worker exited: " + std::to_string(code));
             CloseHandle(worker); worker = nullptr;
+            // (17) remember what the capture said, for LastSession.txt
+            {
+                std::ifstream vf(currentFolder / L"verdict.txt");
+                std::string line;
+                while (std::getline(vf, line))
+                    if (line.rfind("VERDICT: ", 0) == 0) { facts.lastVerdict = line.substr(9); break; }
+                facts.lastCapture = CallStacks::Narrow(currentFolder.filename().wstring());
+            }
+            if (workerOp) { InterlockedExchange(&p->openPapyrusStop, 0); workerOp = false; }
             // The worker normally releases its lease on exit. This also handles
             // a worker that failed before opening the mapping or crashed.
             if (ReadFlag(&p->captureOwner) == 2) {
@@ -279,7 +318,52 @@ static int Watch(DWORD pid, const wchar_t* mappingName, const fs::path& root) {
         const bool automatic = episode.ObserveState(now, heartbeat, loading ? p->loadMs : p->frameMs,
             worker != nullptr || owner == 1 || owner == 2,
             static_cast<ULONGLONG>(ReadTick(&p->captureEndTick)), loading, p->captureLoading != 0, gameReady) && autoCount < p->maxCaptures;
-        if (manual || automatic) {
+        // ---- (17) once a second: RAM paging, slow loads, module list
+        if (now - lastSample >= 1000) {
+            const auto dt = lastSample ? now - lastSample : 0;
+            lastSample = now;
+            const bool pg = paging.Sample(now);
+            InterlockedExchange(&p->pagingActive, pg ? 1 : 0);
+            if (pg && !pagingWas) Log(log, "WARNING: RAM " + std::to_string(paging.Load()) + "% full and Windows is paging hard (" +
+                                           std::to_string(static_cast<int>(paging.PagesIn())) + " pages/s read from disk) for 15+ seconds: everything slows down");
+            if (!pg && pagingWas) Log(log, "RAM paging back to normal (RAM " + std::to_string(paging.Load()) + "%)");
+            pagingWas = pg;
+            if (loading && !wasLoading) { loadBegan = now; loadPagingMs = 0; }
+            if (loading && (pg || (paging.Load() >= 85 && paging.PagesIn() >= 1000.0))) loadPagingMs += dt;
+            if (!loading && wasLoading && loadBegan) {
+                const auto len = now - loadBegan;
+                if (len >= 20000 && loadPagingMs * 2 >= len) {
+                    const auto text = std::to_string(len / 1000) + " s, RAM full and paging for " + std::to_string(loadPagingMs / 1000) + " s of it (" + SessionEnd::Stamp() + ")";
+                    Log(log, "slow loading screen caused by paging: " + text);
+                    if (facts.slowLoads.size() < 20) facts.slowLoads.push_back(text);
+                }
+            }
+            wasLoading = loading;
+            if (now - lastModules >= 5000 && !worker) {
+                lastModules = now;
+                mods = SessionEnd::Modules(pid);
+                if (!openPapyrus && SessionEnd::HasOpenPapyrus(mods)) {
+                    openPapyrus = true;
+                    Log(log, "Open Papyrus detected (OpenPapyrus.dll)");
+                }
+            }
+        }
+        // ---- (17) Open Papyrus early catch: the game stopped answering and the main thread waits inside OpenPapyrus.dll
+        {
+            const auto any = (std::max)({ static_cast<ULONGLONG>(ReadTick(&p->frameTick)), static_cast<ULONGLONG>(ReadTick(&p->progressTick)),
+                static_cast<ULONGLONG>(ReadTick(&p->shaderTick)) });
+            if (any && now >= any && now - any < 500) opChecked = false;
+            if (openPapyrus && gameReady && !opChecked && !worker && owner == 0 && any && now >= any && now - any >= 2500) {
+                opChecked = true;
+                if (SessionEnd::MainWaitsInOpenPapyrus(pid, static_cast<DWORD>(ReadFlag(&p->mainThreadId)))) {
+                    opTrigger = true;
+                    ++facts.openPapyrusCatches;
+                    InterlockedExchange(&p->openPapyrusStop, 1);
+                    Log(log, "Open Papyrus stop caught: no frame for " + std::to_string(now - any) + " ms and the main thread waits inside OpenPapyrus.dll (it closes the game after 5 s); capturing now");
+                }
+            }
+        }
+        if (manual || automatic || opTrigger) {
             if (worker) {
                 // Retain a manual request until the current worker finishes.
             } else if (InterlockedCompareExchange(&p->captureOwner, 2, 0) != 0) {
@@ -290,20 +374,25 @@ static int Watch(DWORD pid, const wchar_t* mappingName, const fs::path& root) {
                 // during a capture cannot cause an immediate second automatic capture.
                 episode.Captured();
                 try {
+                const bool op = opTrigger && !manual;
+                opTrigger = false;
                 const std::wstring prefix = manual ? L"independent_manual_" : L"independent_emergency_";
                 Prune(root, prefix, manual ? p->keepManual : p->keepEmergency);
                 const auto folder = root / (prefix + Stamp() + L"_" + std::to_wstring(++sequence));
                 fs::create_directories(folder, ec);
                 const auto stage = folder / L"capture.log";
-                Log(stage, std::string("capture requested, reason: ") + (manual ? "manual key" : loading ? "loading progress stopped" : "frame heartbeat stopped") +
+                currentFolder = folder;
+                workerOp = op;
+                Log(stage, std::string("capture requested, reason: ") + (manual ? "manual key" : op ? "Open Papyrus stop (main thread waits for a stuck script worker)" : loading ? "loading progress stopped" : "frame heartbeat stopped") +
                     ", target pid " + std::to_string(pid) + ", heartbeat age ms " + (heartbeat ? std::to_string(now - heartbeat) : "unknown"));
                 const DWORD level = manual && !p->manualDump ? 0 : p->dumpLevel;
-                std::wstring command = L"\"" + std::wstring(exe) + L"\" --capture " + std::to_wstring(pid) + L" \"" + folder.wstring() + L"\" " + std::to_wstring(level) + L" \"" + mappingName + L"\"";
+                std::wstring command = L"\"" + std::wstring(exe) + L"\" --capture " + std::to_wstring(pid) + L" \"" + folder.wstring() + L"\" " + std::to_wstring(level) + L" \"" + mappingName + L"\" " +
+                                       (manual ? L"manual" : op ? L"openpapyrus" : loading ? L"loading" : L"frame");
                 STARTUPINFOW si{}; si.cb = sizeof(si); PROCESS_INFORMATION pi{};
                 if (CreateProcessW(exe, command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
                     CloseHandle(pi.hThread); worker = pi.hProcess; workerManual = manual; workerStart = now; slowWorkerLogged = false;
                     Log(log, "capture worker started: " + folder.string());
-                    if (!manual) ++autoCount;
+                    if (!manual) { ++autoCount; ++facts.autoCaptures; }
                 } else {
                     Log(stage, "capture worker launch FAILED: " + std::to_string(GetLastError()));
                     InterlockedExchange64(&p->captureEndTick, static_cast<LONG64>(now));
@@ -340,6 +429,37 @@ static int Watch(DWORD pid, const wchar_t* mappingName, const fs::path& root) {
         Sleep(20);
     }
     Log(log, "target exited; independent monitor stopping");
+    // ---- (17) how the session ended: LastSession.txt (the plugin shows a short notice on the next save load)
+    try {
+        DWORD exitCode = 0;
+        GetExitCodeProcess(process, &exitCode);
+        facts.exitCode = exitCode;
+        facts.quit = ReadFlag(&p->quitSeen) != 0;
+        facts.detach = ReadFlag(&p->cleanDetach) != 0;
+        facts.gameReady = ReadFlag(&p->gameReady) != 0;
+        facts.loading = ReadFlag(&p->loading) != 0;
+        facts.deviceRemoved = ReadFlag(&p->deviceRemoved);
+        const auto now = GetTickCount64();
+        const auto hb = static_cast<ULONGLONG>(facts.loading ? ReadTick(&p->progressTick) : (std::max)(ReadTick(&p->frameTick), ReadTick(&p->shaderTick)));
+        facts.heartbeatAgeMs = hb && now >= hb ? now - hb : 0;
+        facts.pagingEpisodes = paging.Episodes();
+        facts.cell.assign(p->cell, strnlen(p->cell, sizeof(p->cell)));
+        std::map<std::string, std::map<DWORD, long>> byModule;
+        for (const auto& e : p->survived) {
+            if (!e.address || !e.count) continue;
+            const auto* m = SessionEnd::FindModule(mods, static_cast<std::uintptr_t>(e.address));
+            byModule[m ? m->name : std::string("run-time code (no module)")][static_cast<DWORD>(e.code)] += e.count;
+        }
+        for (const auto& [mod, codes] : byModule)
+            for (const auto& [code, count] : codes) {
+                const auto name = SessionEnd::CodeName(code);
+                facts.survived.emplace_back(mod, std::to_string(count) + " x " + SessionEnd::Hex32(code) + (name.empty() ? "" : " " + name));
+            }
+        facts.survivedDropped = ReadFlag(&p->survivedDropped);
+        facts.crashLog = SessionEnd::NewestCrashLog(root.parent_path(), sessionStart);
+        SessionEnd::Write(root, facts);
+        Log(log, "LastSession.txt written (exit code " + SessionEnd::Hex32(exitCode) + ")");
+    } catch (const std::exception& e) { Log(log, std::string("LastSession.txt FAILED: ") + e.what()); }
     if (worker) {
         // The target has exited, so ending our own worker cannot leave a live game thread suspended.
         TerminateProcess(worker, 11);
@@ -386,7 +506,7 @@ static int Main(int argc, wchar_t** argv) {
     }
     if (argc == 5 && wcscmp(argv[1], L"--watch") == 0)
         return Watch(static_cast<DWORD>(wcstoul(argv[2], nullptr, 10)), argv[3], fs::path(argv[4]));
-    if (argc == 6 && wcscmp(argv[1], L"--capture") == 0) {
+    if ((argc == 6 || argc == 7) && wcscmp(argv[1], L"--capture") == 0) {
         WorkerLease lease(argv[5]);
         if (!lease.p || lease.p->version != kIndependentProtocol) return 6;
         DWORD pid = static_cast<DWORD>(wcstoul(argv[2], nullptr, 10));
@@ -405,7 +525,30 @@ static int Main(int argc, wchar_t** argv) {
         // (14) Follow the main thread's code: running or waiting, code patched in memory, where its jumps lead
         HookTrace::Write(pid, static_cast<DWORD>(lease.p->mainThreadId), folder / L"hook_trace.txt", log, &Log);
         // (15) Real call stacks for every thread, unwound with the modules' unwind tables, with Address Library IDs
-        CallStacks::Write(pid, static_cast<DWORD>(lease.p->mainThreadId), folder / L"call_stacks.txt", log, &Log);
+        // (17) with the verdict, signature, freeze history and Papyrus stacks
+        Verdict::Context ctx;
+        {
+            auto* sp = lease.p;
+            const std::wstring why = argc == 7 ? argv[6] : L"";
+            ctx.manual = why == L"manual";
+            ctx.openPapyrusStop = why == L"openpapyrus" || ReadFlag(&sp->openPapyrusStop) != 0;
+            ctx.reason = ctx.manual ? "manual capture key" : ctx.openPapyrusStop ? "Open Papyrus stop (caught early)" : why == L"loading" ? "loading progress stopped" : "the game stopped drawing frames";
+            ctx.loading = ReadFlag(&sp->loading) != 0;
+            const auto save = static_cast<ULONGLONG>(ReadTick(&sp->saveTick)), frame = static_cast<ULONGLONG>(ReadTick(&sp->frameTick));
+            ctx.saving = save && save >= frame && GetTickCount64() - save < 15 * 60 * 1000;
+            ctx.paging = ReadFlag(&sp->pagingActive) != 0;
+            ctx.deviceRemoved = ReadFlag(&sp->deviceRemoved);
+            for (int tries = 0; tries < 50; ++tries) {
+                const auto seq = ReadFlag(&sp->textSeq);
+                if (seq & 1) { Sleep(1); continue; }
+                ctx.cell.assign(sp->cell, strnlen(sp->cell, sizeof(sp->cell)));
+                ctx.menus.assign(sp->menus, strnlen(sp->menus, sizeof(sp->menus)));
+                if (ReadFlag(&sp->textSeq) == seq) break;
+            }
+            ctx.root = folder.parent_path();
+            ctx.folder = folder;
+        }
+        CallStacks::Write(pid, static_cast<DWORD>(lease.p->mainThreadId), folder / L"call_stacks.txt", log, &Log, Verdict::Analyzer(ctx, log, &Log));
         if (lease.p->waitChains) WaitChainsBounded(pid, folder, argv[5]);
         else Log(log, "wait chains SKIPPED: bWaitChains=0");
         if (level > 1 && result == 0) result = Dump(pid, folder / L"SkyrimSE_extended.dmp", level, log);
@@ -430,7 +573,7 @@ int wmain(int argc, wchar_t** argv) {
             fs::path folder;
             if (argc == 5 && wcscmp(argv[1], L"--watch") == 0) folder = argv[4];
             else if (argc == 5 && wcscmp(argv[1], L"--waitchains") == 0) folder = argv[3];
-            else if (argc == 6 && wcscmp(argv[1], L"--capture") == 0) folder = argv[3];
+            else if ((argc == 6 || argc == 7) && wcscmp(argv[1], L"--capture") == 0) folder = argv[3];
             else if (argc == 4) folder = fs::path(argv[2]).parent_path();
             if (!folder.empty()) Log(folder / L"independent_error.log", e.what());
         } catch (...) {}

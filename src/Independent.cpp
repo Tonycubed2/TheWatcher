@@ -40,6 +40,64 @@ namespace Independent
         if (auto p = g_shared.load(std::memory_order_acquire)) FrameHeartbeat(p);
         if (auto p = g_shared.load(std::memory_order_acquire)) InterlockedExchange(&p->loading, 0);
     }
+    // ---- (17) session facts for the helper: how the session ends, where it froze, errors it survived ----
+    namespace {
+        void PutText(IndependentShared* p, char* a_dst, std::size_t a_size, const std::string& a_text) {
+            InterlockedIncrement(&p->textSeq);  // odd: being written
+            const auto n = (std::min)(a_text.size(), a_size - 1);
+            std::memcpy(a_dst, a_text.data(), n);
+            a_dst[n] = '\0';
+            InterlockedIncrement(&p->textSeq);  // even: complete
+        }
+        // Runs on whatever thread raised the exception, before any handler. Interlocked operations only:
+        // no allocation, no locks, no logging. Always lets the exception continue to the normal handlers.
+        LONG CALLBACK CountException(EXCEPTION_POINTERS* a_info) {
+            auto p = g_shared.load(std::memory_order_acquire);
+            if (!p || !a_info || !a_info->ExceptionRecord) return EXCEPTION_CONTINUE_SEARCH;
+            const auto code = static_cast<LONG>(a_info->ExceptionRecord->ExceptionCode);
+            // Not errors: thread naming, debug output, debugger control
+            switch (static_cast<DWORD>(code)) {
+            case 0x406D1388: case 0x40010006: case 0x4001000A: case 0x40010005: case 0x40010008:
+                return EXCEPTION_CONTINUE_SEARCH;
+            default: break;
+            }
+            const auto address = static_cast<LONG64>(reinterpret_cast<std::uintptr_t>(a_info->ExceptionRecord->ExceptionAddress));
+            const auto n = static_cast<std::size_t>(std::size(p->survived));
+            std::size_t slot = static_cast<std::size_t>((static_cast<std::uint64_t>(address) >> 4) ^ static_cast<std::uint32_t>(code)) % n;
+            for (std::size_t i = 0; i < n; ++i, slot = (slot + 1) % n) {
+                auto& e = p->survived[slot];
+                const auto have = InterlockedCompareExchange64(&e.address, address, 0);
+                if (have == 0) InterlockedExchange(&e.code, code);
+                if (have == 0 || (have == address && e.code == code)) {
+                    InterlockedIncrement(&e.count);
+                    return EXCEPTION_CONTINUE_SEARCH;
+                }
+            }
+            InterlockedIncrement(&p->survivedDropped);
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+    }
+    void SetCell(const std::string& a_text) {
+        if (auto p = g_shared.load(std::memory_order_acquire)) PutText(p, p->cell, sizeof(p->cell), a_text);
+    }
+    void SetMenus(const std::string& a_text) {
+        if (auto p = g_shared.load(std::memory_order_acquire)) PutText(p, p->menus, sizeof(p->menus), a_text);
+    }
+    void Saving() {
+        if (auto p = g_shared.load(std::memory_order_acquire)) InterlockedExchange64(&p->saveTick, static_cast<LONG64>(GetTickCount64()));
+    }
+    void LoadDone() {
+        if (auto p = g_shared.load(std::memory_order_acquire)) InterlockedExchange64(&p->loadDoneTick, static_cast<LONG64>(GetTickCount64()));
+    }
+    void QuitSeen() {
+        if (auto p = g_shared.load(std::memory_order_acquire)) InterlockedExchange(&p->quitSeen, 1);
+    }
+    void CleanDetach() {
+        if (auto p = g_shared.load(std::memory_order_acquire)) InterlockedExchange(&p->cleanDetach, 1);
+    }
+    void DeviceRemoved(long a_hr) {
+        if (auto p = g_shared.load(std::memory_order_acquire)) InterlockedExchange(&p->deviceRemoved, a_hr);
+    }
     void ShaderCompiling() {
         if (auto p = g_shared.load(std::memory_order_acquire))
             InterlockedExchange64(&p->shaderTick, static_cast<LONG64>(GetTickCount64()));
@@ -52,7 +110,7 @@ namespace Independent
             if (!reported) {
                 reported = true;
                 DWORD code = 0; GetExitCodeProcess(g_process, &code);
-                spdlog::error("Independent helper exited (code {}); falling back to in-game hotkey polling. Verify the matching 13 EXE (protocol 13) and independent logs", code);
+                spdlog::error("Independent helper exited (code {}); falling back to in-game hotkey polling. Verify the matching version 17 TheWatcherDump.exe (protocol 14) and independent logs", code);
             }
             return false;
         }
@@ -106,7 +164,7 @@ namespace Independent
             return;
         }
         const auto exe = std::filesystem::path(path).parent_path() / L"TheWatcherDump.exe";
-        const auto name = std::format(L"Local\\TheWatcher13_{}_{}", GetCurrentProcessId(), GetTickCount64());
+        const auto name = std::format(L"Local\\TheWatcher14_{}_{}", GetCurrentProcessId(), GetTickCount64());
         g_mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(IndependentShared), name.c_str());
         if (!g_mapping) { spdlog::error("Independent mapping failed: {}", GetLastError()); return; }
         auto p = static_cast<IndependentShared*>(MapViewOfFile(g_mapping, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(IndependentShared)));
@@ -149,13 +207,15 @@ namespace Independent
         if (!CreateProcessW(exe.c_str(), cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
             const auto error = GetLastError();
             UnmapViewOfFile(p); CloseHandle(g_mapping); g_mapping = nullptr;
-            spdlog::error("Independent helper could not start (error {}); install the matching 13 TheWatcherDump.exe (protocol 13) beside the DLL", error);
+            spdlog::error("Independent helper could not start (error {}); install the matching version 17 TheWatcherDump.exe (protocol 14) beside the DLL", error);
             return;
         }
         CloseHandle(pi.hThread);
         g_process = pi.hProcess;
         // Mapping and process handle live for this game session. Avoid unloading races with heartbeat writers.
         g_shared.store(p, std::memory_order_release);
+        // (17) count the errors the game survives (first in line, only counts, never handles one)
+        if (AddVectoredExceptionHandler(1, CountException)) spdlog::info("Survived-error counter installed");
         spdlog::info("Independent helper started: pid {}, frame threshold {:.1f}s; manual capture available now; automatic detection gated until DataLoaded; focus ignored", pi.dwProcessId, cfg.independentFrameSec);
     }
 }

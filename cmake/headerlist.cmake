@@ -16,4 +16,6 @@ set(headers ${headers}
     src/Hotkey.h
     src/HookTrace.h
     src/CallStacks.h
+    src/Session.h
+    src/Verdict.h
 )

@@ -1,4 +1,5 @@
 #pragma once
+#include <string>
 namespace Independent
 {
     void Start();
@@ -10,6 +11,14 @@ namespace Independent
     void LoadEnd();
     // (12) The main thread is compiling shaders right now: keeps the helper from treating the pause as a freeze
     void ShaderCompiling();
+    // (17) session facts for the helper's verdicts and the LastSession summary
+    void SetCell(const std::string& a_text);
+    void SetMenus(const std::string& a_text);
+    void Saving();
+    void LoadDone();
+    void QuitSeen();
+    void CleanDetach();
+    void DeviceRemoved(long a_hr);
     bool PendingManual();
     bool PendingAutomatic();
     void Acknowledge(bool manual);

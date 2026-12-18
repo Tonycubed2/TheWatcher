@@ -32,6 +32,7 @@
 #include <fstream>
 #include <map>
 #include <memory>
+#include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
@@ -494,7 +495,7 @@ namespace CallStacks
     // LockForRead / LockForWrite are matched to the lock they wait for (its address is in a saved register of the
     // wait frame or its caller), then to the thread that holds it.
     inline std::string LockReport(const Target& t, const AddressLibrary& al, const Module* exe, const std::wstring& ver,
-        const std::vector<std::pair<DWORD, Walk>>& walks)
+        const std::vector<std::pair<DWORD, Walk>>& walks, std::vector<LockWait>* outWaits = nullptr)
     {
         if (!exe || !al.Loaded()) return {};
         const bool se = ver.rfind(L"1-5-", 0) == 0;
@@ -563,6 +564,7 @@ namespace CallStacks
             if (bestP) lw.object = Describe(t, bestP) + " at +" + Hex(lw.lock - bestP);
         }
 
+        if (outWaits) *outWaits = waits;  // (17) for the verdict
         std::string r = "LOCK WAITS (threads blocked on Skyrim read/write locks)\n";
         std::map<DWORD, std::set<DWORD>> edges;  // waiter -> threads it waits for
         for (const auto& lw : waits) {
@@ -621,9 +623,29 @@ namespace CallStacks
         return s;
     }
 
+    // (17) Everything the call-stack pass collected, handed to an analyzer (the verdict, Papyrus stacks, thread
+    // labels) before call_stacks.txt is written. The analyzer fills top / notes / bottom.
+    struct Session
+    {
+        Target&                               target;
+        const AddressLibrary&                 al;
+        const Module*                         exe;
+        std::wstring                          gameVer;
+        DWORD                                 mainTid;
+        HANDLE                                process;
+        std::vector<Frozen>&                  threads;
+        std::vector<std::pair<DWORD, Walk>>&  walks;
+        std::vector<LockWait>                 waits;
+        std::string                           lockText;
+        std::string                           top;     // written first, above LOCK WAITS
+        std::map<DWORD, std::string>          notes;   // per thread, written under its "MAIN THREAD" / thread id line
+        std::string                           bottom;  // written last
+    };
+
     // Writes call_stacks.txt: the main thread first, then every other thread, threads with identical
     // stacks grouped together.
-    inline void Write(DWORD pid, DWORD mainTid, const fs::path& file, const fs::path& log, void (*logFn)(const fs::path&, const std::string&))
+    inline void Write(DWORD pid, DWORD mainTid, const fs::path& file, const fs::path& log, void (*logFn)(const fs::path&, const std::string&),
+        const std::function<void(Session&)>& analyze = {})
     {
         HANDLE process = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, pid);
         if (!process) { logFn(log, "call stacks FAILED: cannot open the game process (" + std::to_string(GetLastError()) + ")"); return; }
@@ -669,8 +691,8 @@ namespace CallStacks
         }
 
         std::wstring gameVer = exe ? GameVersion(exe->path) : std::wstring{};
-        std::ofstream out(file);
-        out << "Version 16 call stacks (unwound with each module's unwind tables, read from the running game).\n"
+        std::ostringstream out;
+        out << "Version 17 call stacks (unwound with each module's unwind tables, read from the running game).\n"
             << "These are the real chains of callers, not raw stack values. Frame #0 is where the thread is now;\n"
             << "each line below it is the function that called the line above. SkyrimSE.exe frames carry the\n"
             << "Address Library ID (same IDs CrashLogger and CommonLib use).\n"
@@ -679,17 +701,31 @@ namespace CallStacks
             << alText << "\n\n";
 
         std::vector<std::pair<DWORD, Walk>> walks;
+        std::map<DWORD, Walk>               walkOf;
+        for (std::size_t i = 0; i < threads.size(); ++i) {
+            const auto& f = threads[i];
+            if (!f.ok) continue;
+            walks.emplace_back(f.tid, Unwind(target, f, i == 0 && mainTid ? 128 : 48));
+            walkOf[f.tid] = walks.back().second;
+        }
+        Session session{ target, al, exe, gameVer, mainTid, process, threads, walks, {}, {}, {}, {}, {} };
+        session.lockText = LockReport(target, al, exe, gameVer, walks, &session.waits);
+        if (analyze) {
+            try { analyze(session); }
+            catch (const std::exception& e) { session.top += std::string("(the verdict could not be made: ") + e.what() + ")\n\n"; }
+        }
+
         std::string                         mainText;
         std::vector<std::string> otherKeys;
         std::map<std::string, std::vector<DWORD>> groups;
         for (std::size_t i = 0; i < threads.size(); ++i) {
             const auto& f = threads[i];
             std::string body;
+            if (const auto note = session.notes.find(f.tid); note != session.notes.end()) body += note->second;
             if (!f.ok) {
-                body = "  context unavailable\n";
+                body += "  context unavailable\n";
             } else {
-                const auto w = Unwind(target, f, i == 0 && mainTid ? 128 : 48);
-                walks.emplace_back(f.tid, w);
+                const auto& w = walkOf[f.tid];
                 for (std::size_t k = 0; k < w.frames.size(); ++k) {
                     body += "  #" + std::to_string(k) + "  " + FrameText(target, al, exe, w.frames[k].rip);
                     if (k && !w.frames[k].viaTable) body += "   (leaf/return-address step)";
@@ -705,7 +741,7 @@ namespace CallStacks
                 groups[body].push_back(f.tid);
             }
         }
-        out << LockReport(target, al, exe, gameVer, walks) << mainText;
+        out << session.top << session.lockText << mainText;
         out << "OTHER THREADS (" << threads.size() - (mainTid ? 1 : 0) << ", identical stacks grouped)\n\n";
         for (const auto& key : otherKeys) {
             const auto& tids = groups[key];
@@ -714,7 +750,11 @@ namespace CallStacks
             if (tids.size() > 12) out << ", ...";
             out << '\n' << key << '\n';
         }
-        out.flush();
+        out << session.bottom;
+        {
+            std::ofstream file_(file, std::ios::binary);
+            file_ << out.str();
+        }
         CloseHandle(process);
         logFn(log, "call stacks saved (" + std::to_string(threads.size()) + " threads)");
     }

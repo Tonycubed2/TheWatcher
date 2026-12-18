@@ -3,6 +3,7 @@
 #include "Events.h"
 #include "Settings.h"
 #include "Independent.h"
+#include "Session.h"
 #include "AddressLib.h"
 #include "Util.h"
 
@@ -410,6 +411,7 @@ namespace Monitor
 							           std::format("CELL {:08X} '{}' {} ({},{}) location '{}'", id, g_ctx.cellName, g_ctx.worldspace, gx, gy, g_ctx.location);
 						}
 						Events::Write(line);
+						Independent::SetCell(line);  // (17) where a freeze happens, for the helper's verdict and history
 						g_lastLocationID = locID;
 					}
 					g_state.cellFormID.store(id);
@@ -482,6 +484,7 @@ namespace Monitor
 
 			if (now - g_lastInfoNs >= 1'000'000'000) {
 				g_lastInfoNs = now;
+				Session::EverySecond();  // (17) quit flag, GPU device lost
 				if (loading) {
 					ReconcileLoading();
 				} else {
@@ -528,6 +531,7 @@ namespace Monitor
 						g_openMenus.erase(it);
 					}
 					g_ctx.openMenus = JoinMenus();
+					Independent::SetMenus(g_ctx.openMenus);  // (17)
 				}
 				// Cursor and Fader toggle constantly and add nothing
 				if (name != "Cursor Menu" && name != "Fader Menu") {
@@ -804,9 +808,9 @@ namespace Monitor
 		const char* what = nullptr;
 		switch (a_type) {
 		case SKSE::MessagingInterface::kPreLoadGame:  kind = "save load"; what = "SAVE LOAD requested"; break;
-		case SKSE::MessagingInterface::kPostLoadGame: what = "SAVE LOAD done"; break;
+		case SKSE::MessagingInterface::kPostLoadGame: what = "SAVE LOAD done"; Independent::LoadDone(); Session::AfterSaveLoad(); break;
 		case SKSE::MessagingInterface::kNewGame:      kind = "new game"; what = "NEW GAME"; break;
-		case SKSE::MessagingInterface::kSaveGame:     what = "GAME SAVED"; break;
+		case SKSE::MessagingInterface::kSaveGame:     what = "GAME SAVED"; Independent::Saving(); break;
 		default: return;
 		}
 		if (kind) {

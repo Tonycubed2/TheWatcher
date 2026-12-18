@@ -8,4 +8,5 @@ set(sources ${sources}
     src/Events.cpp
     src/Independent.cpp
     src/Hotkey.cpp
+    src/Session.cpp
 )

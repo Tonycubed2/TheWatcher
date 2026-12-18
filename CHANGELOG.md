@@ -1,3 +1,41 @@
+## Version 17 - plain-English verdicts, freeze history, crash or clean quit (inspired by BlackBox)
+
+Several ideas in this version were inspired by BlackBox. All code is written from scratch; nothing was copied.
+
+Verdict at the top of every hang report
+- call_stacks.txt now starts with a short verdict in plain English: what kind of freeze it is, which mod or part of the game is involved, and what to try next.
+- The same text is saved as verdict.txt in the capture folder.
+- Kinds it tells apart: Papyrus script engine stopped, graphics driver lost, deadlock, a thread holding a lock, saving, GPU, audio, file reading, loading screen, a mod stuck in a loop, menus, and unknown.
+- NPCs found on the stuck threads are named (name and form ID).
+
+Freeze history across sessions
+- Every capture gets a signature. The same freeze gets the same signature every time.
+- FreezeHistory.txt in the Watchdog folder lists each kind of freeze: how often it happened, first and last time, where, which NPCs and mods were on the call chain, and the newest report folder.
+- Old capture folders are pruned so the newest report of each kind is kept.
+
+Papyrus scripts on the stuck thread
+- When a thread is running Papyrus, the report lists the scripts and functions on its stack (script, state, function).
+
+Open Papyrus support
+- Open Papyrus is detected and treated as the script engine.
+- Its worker threads are labeled in the report.
+- Open Papyrus stops the game after 5 seconds when scripts don't finish. The Watcher now catches this at about 2.5 seconds, so the capture shows the real cause before the game is ended.
+
+Crash or clean quit
+- When the game ends, the helper writes LastSession.txt in the Watchdog folder: how the session ended (quit, crash with exit code, freeze, stuck loading screen), the likely cause, the newest crash log, the last place, the last capture and its verdict.
+- SessionHistory.txt keeps one entry per session.
+- Errors the game kept running through are counted by module (which DLL threw them and how often).
+- A few seconds after the next save load, a short on-screen notice says if the last session crashed, froze or ended without Quit. Nothing is shown after a clean quit.
+
+GPU and RAM checks
+- Graphics device lost (driver reset or GPU hang) is detected and reported.
+- Warning in the verdict when RAM is 85% full or more and Windows is paging hard at the time of the freeze.
+- Slow loading screens (20 seconds or more) that were caused by paging are tagged in LastSession.txt.
+
+Other
+- Helper protocol is now 14. Install TheWatcher.dll and TheWatcherDump.exe together.
+- No new INI settings.
+
 ## Version 16 - lock waits and deadlocks, beeps back
 
 - call_stacks.txt has a new LOCK WAITS section when threads are stuck on Skyrim's read/write locks (BSReadWriteLock):

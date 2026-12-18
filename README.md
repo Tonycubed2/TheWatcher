@@ -2,7 +2,13 @@
 
 Build and install TheWatcher.dll and TheWatcherDump.exe together from this source; the IPC protocol is now 13. Existing INI settings remain supported. The helper starts during plugin initialization and accepts the configured manual key before DataLoaded. External automatic capture remains off until game monitoring initializes and a fresh heartbeat arrives. Event sinks and the in-game watchdog still start at DataLoaded. See BUILD_VERSION_13.txt for build steps, validation steps and limitations.
 
-# The Watcher — version 13
+# The Watcher — version 17
+
+Version 17 adds a plain-English verdict to every hang report, a freeze history across sessions, Papyrus script stacks, Open Papyrus support, a crash-or-clean-quit summary (LastSession.txt) with an on-screen notice, and GPU device-lost and RAM paging checks. Several ideas were inspired by BlackBox; all code is written from scratch. See CHANGELOG.md.
+
+New files in the Watchdog folder: FreezeHistory.txt, LastSession.txt, SessionHistory.txt. New file in each capture folder: verdict.txt. Helper protocol is 14: install TheWatcher.dll and TheWatcherDump.exe together.
+
+## Earlier notes (version 13)
 
 Reduces capture interference during legitimate loading and improves helper lifetime,
 dump integrity and storage retention. Gameplay freeze detection remains 8 seconds.

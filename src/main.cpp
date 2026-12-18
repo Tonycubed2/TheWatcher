@@ -8,6 +8,7 @@
 #include "Settings.h"
 #include "Util.h"
 #include "Watchdog.h"
+#include "Session.h"
 
 // Printed in the build output, so you can see whether CommonLib was built with SE (1.5.97) support.
 // The authoritative check is the DLL's exports: SKSEPlugin_Query (SE) and SKSEPlugin_Version (AE).
@@ -57,7 +58,7 @@ namespace
 			spdlog::info("Startup: DataLoaded received; initializing game-dependent monitoring");
 			if (Settings::Get().eventsLog) {
 				Events::Open();
-				Events::Write(std::format("SESSION START  The Watcher version 16, game {}, pid {}", REL::Module::get().version().string(), GetCurrentProcessId()));
+				Events::Write(std::format("SESSION START  The Watcher version 17, game {}, pid {}", REL::Module::get().version().string(), GetCurrentProcessId()));
 			}
 			spdlog::info("Startup: registering event sinks");
 			Monitor::RegisterEventSinks();
@@ -72,6 +73,14 @@ namespace
 	}
 }
 
+// (17) An orderly process end (ExitProcess) unloads the plugin with a non-null lpReserved; a crash or a
+// TerminateProcess never gets here. The helper combines this with the exit code and the game's Quit flag.
+BOOL APIENTRY DllMain(HMODULE, DWORD a_reason, LPVOID a_reserved)
+{
+	if (a_reason == DLL_PROCESS_DETACH) Session::OnDetach(a_reserved != nullptr);
+	return TRUE;
+}
+
 SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 {
 	SKSE::Init(a_skse);
@@ -81,7 +90,7 @@ SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 	const char* runtime = REL::Module::IsVR() ? "VR (1.4.x)" :
 	                      REL::Module::IsAE() ? (ver.minor() >= 7 ? "AE (1.7.x)" : "AE (1.6.x)") :
 	                      (REL::Module::IsSE() ? "SE (1.5.x)" : "unknown");
-	spdlog::info("The Watcher version 16, game {} - runtime {} (built with CommonLibSSE-NG 6.7.0)", ver.string(), runtime);
+	spdlog::info("The Watcher version 17, game {} - runtime {} (built with CommonLibSSE-NG 6.7.0)", ver.string(), runtime);
 
 	// Plugins load on the game's main thread; the frame hook confirms this on its first call anyway
 	Monitor::Get().mainThreadId.store(GetCurrentThreadId());

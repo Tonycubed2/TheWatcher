@@ -9,7 +9,7 @@
 
 // Fixed x64 IPC layout. All mutable fields use Windows interlocked operations;
 // no game mutex, allocator, logger or engine API is used by heartbeat writers.
-inline constexpr DWORD kIndependentProtocol = 13; // requires the matching startup-fix helper
+inline constexpr DWORD kIndependentProtocol = 14; // (17) session end, saving, cell/menus, survived errors
 struct alignas(8) IndependentShared
 {
     DWORD version = kIndependentProtocol;
@@ -43,6 +43,22 @@ struct alignas(8) IndependentShared
     // Protocol 13 requires matching binaries; older helpers are rejected.
     alignas(8) volatile LONG64 shaderTick = 0;
     volatile LONG gameReady = 0; // manual capture works during startup; automatic capture stays off
+    // ---- (17) protocol 14 ----
+    alignas(8) volatile LONG64 saveTick = 0;  // the plugin got SKSE's "saving" message: a save is being written
+    alignas(8) volatile LONG64 loadDoneTick = 0;  // the last save load finished (PostLoadGame)
+    volatile LONG quitSeen = 0;        // the game's own Quit was chosen (Main::quitGame)
+    volatile LONG cleanDetach = 0;     // the plugin was unloaded by ExitProcess (an orderly end of the process)
+    volatile LONG deviceRemoved = 0;   // HRESULT of ID3D11Device::GetDeviceRemovedReason; 0 = the GPU device is fine
+    volatile LONG textSeq = 0;         // odd while cell / menus below are being rewritten
+    char cell[192]{};                  // where the player is ("CELL 0001A26F 'Breezehome' (interior) location 'Whiterun'")
+    char menus[192]{};                 // menus open right now
+    // Errors the game kept running through: one slot per distinct code + address, counted.
+    // Filled by the plugin's exception handler with interlocked operations only; the helper names the modules.
+    struct Survived { volatile LONG64 address; volatile LONG code; volatile LONG count; };
+    Survived survived[96]{};
+    volatile LONG survivedDropped = 0;
+    volatile LONG pagingActive = 0;    // written by the helper: RAM 85%+ and paging hard right now
+    volatile LONG openPapyrusStop = 0; // written by the helper monitor: this capture is the Open Papyrus early catch
 };
 inline LONG64 ReadTick(volatile LONG64* p) { return InterlockedCompareExchange64(p, 0, 0); }
 inline LONG ReadFlag(volatile LONG* p) { return InterlockedCompareExchange(p, 0, 0); }

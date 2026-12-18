@@ -1,36 +1,31 @@
 name: Upload to Nexus Mods
 
-# Manual release: Actions tab -> "Upload to Nexus Mods" -> Run workflow.
-# Uploads Tony's own build: release/TheWatcher-<version>.zip committed to main.
-# Nothing is built here. Checks the zip holds the DLL, the helper EXE and the INI, then uploads it as a new
-# version of the main file on Nexus.
+# Runs by itself when a push to main changes VERSION or a zip in release/: it uploads
+# release/TheWatcher-<VERSION>.zip as a new version of the main file, with nexus/changelog.txt, once per version
+# (skipped when release v<VERSION> already exists). Manual run (Actions tab -> Run workflow) still works.
+# Nothing is built here: the zip is the one Tony built on his PC.
 #
 # Needs, in the "nexus" environment (Settings -> Environments -> nexus):
 #   secret   NEXUSMODS_API_KEY  - personal API key from nexusmods.com/settings/api-keys
-#   variable NEXUSMODS_FILE_ID  - optional, "File ID" of the main file (Files tab -> Advanced -> API); default 8047533
-#   variable NEXUSMODS_MOD_ID   - optional, "Unique Mod ID" (same dialog); default 7318624465771
+#   variable NEXUSMODS_FILE_ID  - "File ID" of the main file (Files tab -> Advanced -> API)
+#   variable NEXUSMODS_MOD_ID   - "Unique Mod ID" (same dialog)
 
 on:
+  push:
+    branches: [main]
+    paths: [VERSION, "release/**"]
   workflow_dispatch:
     inputs:
       version:
-        description: "Version shown on Nexus (e.g. 16); release/TheWatcher-<version>.zip must be on main"
+        description: "Version (e.g. 16): uploads release/TheWatcher-<version>.zip, release tag v<version>"
         required: true
       changelog:
-        description: "Changelog text (optional, plain text; use ' | ' to separate lines)"
+        description: "Changelog text (plain text; use ' | ' to separate lines); empty = nexus/changelog.txt"
         required: false
         default: ""
-      file_id:
-        description: "Nexus File ID of the main file (Files tab -> Advanced -> API -> File ID)"
-        required: false
-        default: "8047533"
-      display_name:
-        description: "File name shown on Nexus"
-        required: false
-        default: "The Watcher"
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   upload:
@@ -38,50 +33,83 @@ jobs:
     environment: nexus
     steps:
       - name: Check settings
+        id: cfg
         env:
-          FILE_ID: ${{ inputs.file_id || vars.NEXUSMODS_FILE_ID }}
           HAS_KEY: ${{ secrets.NEXUSMODS_API_KEY != '' }}
+          FILE_ID: ${{ vars.NEXUSMODS_FILE_ID || '8047533' }}
+          MOD_ID: ${{ vars.NEXUSMODS_MOD_ID || '7318624465771' }}
         run: |
-          if [ "$HAS_KEY" != "true" ]; then echo "::error::Secret NEXUSMODS_API_KEY is missing in the nexus environment"; exit 1; fi
-          if [ -z "$FILE_ID" ]; then echo "::error::No File ID: pass file_id or set NEXUSMODS_FILE_ID in the nexus environment"; exit 1; fi
+          ok=true
+          if [ "$HAS_KEY" != "true" ]; then echo "::warning::Secret NEXUSMODS_API_KEY is missing in the nexus environment: nothing uploaded"; ok=false; fi
+          if [ -z "$FILE_ID" ] || [ -z "$MOD_ID" ]; then echo "::warning::Variables NEXUSMODS_FILE_ID / NEXUSMODS_MOD_ID are not set yet (first file not made): nothing uploaded"; ok=false; fi
+          echo "ok=$ok" >> "$GITHUB_OUTPUT"
 
       - name: Check out main
+        if: steps.cfg.outputs.ok == 'true'
         uses: actions/checkout@v4
         with:
           ref: main
-          path: main
 
-      - name: Take the release zip (Tony's build)
+      - name: Version and changelog
+        if: steps.cfg.outputs.ok == 'true'
+        id: v
         env:
-          VERSION: ${{ inputs.version }}
+          GH_TOKEN: ${{ github.token }}
+          IN_VERSION: ${{ inputs.version }}
+          IN_LOG: ${{ inputs.changelog }}
         run: |
-          if [ ! -f "main/release/TheWatcher-$VERSION.zip" ]; then echo "::error::main/release/TheWatcher-$VERSION.zip is missing"; exit 1; fi
-          cp "main/release/TheWatcher-$VERSION.zip" TheWatcher.zip
-          unzip -l TheWatcher.zip
-          for f in SKSE/Plugins/TheWatcher.dll SKSE/Plugins/TheWatcherDump.exe SKSE/Plugins/TheWatcher.ini; do
-            if ! unzip -l TheWatcher.zip | grep -q " $f\$"; then echo "::error::MISSING $f in the zip - not uploading"; exit 1; fi
-          done
-
-      - name: Format changelog
-        id: log
-        if: ${{ inputs.changelog != '' }}
-        env:
-          TEXT: ${{ inputs.changelog }}
-        run: |
+          version="$IN_VERSION"
+          if [ -z "$version" ]; then version=$(tr -d ' \r\n' < VERSION); fi
+          if [ -z "$version" ]; then echo "::error::No version (VERSION file is empty)"; exit 1; fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          skip=false
+          if [ "${{ github.event_name }}" = "push" ] && gh release view "v$version" > /dev/null 2>&1; then
+            echo "Release v$version already exists: this version was uploaded before, nothing to do"; skip=true
+          fi
+          echo "skip=$skip" >> "$GITHUB_OUTPUT"
           {
             echo "text<<CHANGELOG_EOF"
-            printf '%s\n' "$TEXT" | sed 's/ | /\n/g'
+            if [ -n "$IN_LOG" ]; then printf '%s\n' "$IN_LOG" | sed 's/ | /\n/g'; elif [ -f nexus/changelog.txt ]; then tr -d '\r' < nexus/changelog.txt; fi
             echo "CHANGELOG_EOF"
           } >> "$GITHUB_OUTPUT"
 
+      - name: Make sure the zip is there and complete
+        if: steps.cfg.outputs.ok == 'true' && steps.v.outputs.skip != 'true'
+        env:
+          VERSION: ${{ steps.v.outputs.version }}
+        run: |
+          zip="release/TheWatcher-$VERSION.zip"
+          if [ ! -f "$zip" ]; then echo "::error::$zip is not in the repository"; exit 1; fi
+          unzip -l "$zip"
+          for f in SKSE/Plugins/TheWatcher.dll SKSE/Plugins/TheWatcherDump.exe SKSE/Plugins/TheWatcher.ini; do
+            if ! unzip -l "$zip" "$f" > /dev/null; then echo "::error::MISSING $f in $zip - not uploading"; exit 1; fi
+          done
+          cp "$zip" TheWatcher.zip
+
+      - name: Create the GitHub release
+        if: steps.cfg.outputs.ok == 'true' && steps.v.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.v.outputs.version }}
+          NOTES: ${{ steps.v.outputs.text }}
+        run: |
+          tag="v$VERSION"
+          if gh release view "$tag" > /dev/null 2>&1; then
+            echo "Release $tag already exists, leaving it as it is"
+          else
+            printf '%s\n' "${NOTES:-The Watcher $VERSION}" > notes.txt
+            gh release create "$tag" "release/TheWatcher-$VERSION.zip" --target "$GITHUB_SHA" --title "The Watcher $VERSION" --notes-file notes.txt
+          fi
+
       - name: Upload to Nexus Mods
+        if: steps.cfg.outputs.ok == 'true' && steps.v.outputs.skip != 'true'
         uses: Nexus-Mods/upload-action@main
         with:
           api_key: ${{ secrets.NEXUSMODS_API_KEY }}
-          file_id: ${{ inputs.file_id || vars.NEXUSMODS_FILE_ID }}
+          file_id: ${{ vars.NEXUSMODS_FILE_ID || '8047533' }}
           filename: TheWatcher.zip
-          display_name: ${{ inputs.display_name }}
-          version: ${{ inputs.version }}
+          display_name: The Watcher
+          version: ${{ steps.v.outputs.version }}
           mod_id: ${{ vars.NEXUSMODS_MOD_ID || '7318624465771' }}
-          changelog: ${{ steps.log.outputs.text }}
+          changelog: ${{ steps.v.outputs.text }}
           update_mod_version: true
